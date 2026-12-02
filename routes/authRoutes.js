@@ -1,6 +1,7 @@
 const express = require("express");
 const { body } = require("express-validator");
 const auth = require("../controllers/authController");
+const { authenticate } = require("../middleware/auth");
 const router = express.Router();
 
 /**
@@ -22,6 +23,23 @@ const registrationValidationRules = [
 const loginValidationRules = [
   body("email").notEmpty().isEmail().withMessage("Valid email is required"),
   body("password").notEmpty().withMessage("Password is required"),
+];
+const profileValidationRules = [
+  body("firstName")
+    .optional()
+    .trim()
+    .isLength({ min: 1, max: 100 })
+    .withMessage("First name must be between 1 and 100 characters"),
+  body("lastName")
+    .optional()
+    .trim()
+    .isLength({ min: 1, max: 100 })
+    .withMessage("Last name must be between 1 and 100 characters"),
+  body("phone")
+    .optional()
+    .trim()
+    .isLength({ max: 20 })
+    .withMessage("Phone must be 20 characters or fewer"),
 ];
 
 /**
@@ -136,5 +154,49 @@ router.post("/register", registrationValidationRules, auth.register);
  *         description: Server error
  */
 router.post("/login", loginValidationRules, auth.login);
+
+/**
+ * @swagger
+ * /api/auth/me:
+ *   get:
+ *     summary: Get the authenticated user's profile
+ *     tags: [Auth]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Current user profile
+ *       401:
+ *         description: Unauthorized
+ *   put:
+ *     summary: Update the authenticated user's profile
+ *     tags: [Auth]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               firstName:
+ *                 type: string
+ *               lastName:
+ *                 type: string
+ *               phone:
+ *                 type: string
+ *     responses:
+ *       200:
+ *         description: Updated user profile
+ *       400:
+ *         description: No profile fields supplied
+ *       401:
+ *         description: Unauthorized
+ *       422:
+ *         description: Validation error
+ */
+router.get("/me", authenticate, auth.getCurrentUser);
+router.put("/me", authenticate, profileValidationRules, auth.updateCurrentUser);
 
 module.exports = router;

@@ -12,6 +12,7 @@ const { User } = require("../models");
 const {
   generateToken,
   authenticate,
+  requireRole,
   adminOnly,
   studentOnly,
 } = require("./auth");
@@ -139,6 +140,34 @@ describe("studentOnly", () => {
     expect(res.json).toHaveBeenCalledWith({
       success: false,
       message: "Forbidden. Students only.",
+    });
+  });
+
+  describe("requireRole", () => {
+    it.each([
+      ["admin", { role: "admin" }],
+      ["student", { role: "student" }],
+    ])("allows the %s role", (role, user) => {
+      const next = jest.fn();
+
+      requireRole(role)({ user }, createResponse(), next);
+
+      expect(next).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["admin", { role: "student" }, "Forbidden. Admins only."],
+      ["student", { role: "admin" }, "Forbidden. Students only."],
+    ])("rejects a user without the %s role", (role, user, message) => {
+      const res = createResponse();
+
+      requireRole(role)({ user }, res, jest.fn());
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(res.json).toHaveBeenCalledWith({
+        success: false,
+        message,
+      });
     });
   });
 });

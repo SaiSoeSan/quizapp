@@ -3,7 +3,7 @@
 /** @type {import('sequelize-cli').Migration} */
 module.exports = {
   async up(queryInterface, Sequelize) {
-    await queryInterface.bulkInsert("options", [
+    const options = [
       // ===== JAVASCRIPT BASICS (Questions 1-20) =====
       // Q1: Variable declaration
       {
@@ -1400,7 +1400,21 @@ module.exports = {
         created_at: new Date(),
         updated_at: new Date(),
       },
-    ]);
+    ];
+    const freeTextQuestions = await queryInterface.sequelize.query(
+      "SELECT id FROM questions WHERE question_type = 'free_text'",
+      { type: Sequelize.QueryTypes.SELECT },
+    );
+    const freeTextQuestionIds = new Set(
+      freeTextQuestions.map(({ id }) => Number(id)),
+    );
+
+    await queryInterface.bulkInsert(
+      "options",
+      options.filter(
+        (option) => !freeTextQuestionIds.has(option.question_id),
+      ),
+    );
   },
 
   async down(queryInterface, Sequelize) {

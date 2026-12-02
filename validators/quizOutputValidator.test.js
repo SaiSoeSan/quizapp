@@ -1,4 +1,7 @@
-const { validateQuizOutput } = require("./quizOutputValidator");
+const {
+  validateQuizOutput,
+  validateSingleQuestion,
+} = require("./quizOutputValidator");
 
 const validOutput = (overrides = {}) => ({
   title: "JavaScript Fundamentals",
@@ -82,5 +85,42 @@ describe("validateQuizOutput", () => {
 
     expect(validateQuizOutput(missingQuestion, expected).valid).toBe(false);
     expect(validateQuizOutput(missingExplanation, expected).valid).toBe(false);
+  });
+});
+
+describe("validateSingleQuestion", () => {
+  const validQuestion = (overrides = {}) => ({
+    question: "Which keyword allows reassignment?",
+    options: ["const", "let", "class", "import"],
+    correctAnswer: "let",
+    explanation: "let allows reassignment.",
+    ignored: "not returned",
+    ...overrides,
+  });
+
+  it("returns only the validated question fields", () => {
+    expect(validateSingleQuestion(validQuestion())).toEqual({
+      valid: true,
+      data: {
+        question: "Which keyword allows reassignment?",
+        options: ["const", "let", "class", "import"],
+        correctAnswer: "let",
+        explanation: "let allows reassignment.",
+      },
+    });
+  });
+
+  it.each([
+    null,
+    [],
+    {},
+    validQuestion({ options: ["A", "B"] }),
+    validQuestion({ options: ["A", "A", "C", "D"], correctAnswer: "A" }),
+    validQuestion({ correctAnswer: "missing" }),
+    validQuestion({ question: "x".repeat(501) }),
+    validQuestion({ explanation: "x".repeat(1001) }),
+    validQuestion({ options: ["x".repeat(201), "B", "C", "D"] }),
+  ])("rejects an invalid or overlong question", (question) => {
+    expect(validateSingleQuestion(question).valid).toBe(false);
   });
 });

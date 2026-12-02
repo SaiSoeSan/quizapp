@@ -1,13 +1,62 @@
-const { QuestionSet, Question, Option, User, Attempt } = require("../models");
+const {
+  Lesson,
+  Question,
+  Option,
+  User,
+  Attempt,
+  AttemptAnswer,
+} = require("../models");
 const { validationResult } = require("express-validator");
+const { QueryTypes } = require("sequelize");
 const { sequelize } = require("../models");
 const bcrypt = require("bcrypt");
+const {
+  validateQuestionIntegrity,
+} = require("../validators/questionIntegrityValidator");
+const { validatePublishReadiness } = require("../domain/publishReadiness");
+
+const hasRequestField = (body, field) =>
+  Object.prototype.hasOwnProperty.call(body, field);
+
+const sendQuestionIntegrityErrors = (res, errors) =>
+  res.status(422).json({
+    success: false,
+    message: "Validation failed",
+    errors: errors.map((message) => ({ msg: message })),
+  });
+
+const hasRecordedAnswers = async (questionId, transaction) => {
+  const answers = await AttemptAnswer.findAll({
+    where: { questionId },
+    attributes: ["answeredAt", "selectedOptionId", "freeTextAnswer"],
+    transaction,
+  });
+  return answers.some(
+    (answer) =>
+      answer.answeredAt != null ||
+      answer.selectedOptionId != null ||
+      answer.freeTextAnswer != null,
+  );
+};
+
+const getLessonQuestions = (lessonId, transaction) =>
+  Question.findAll({
+    where: { lessonId },
+    include: { model: Option, as: "options" },
+    order: [
+      ["position", "ASC"],
+      ["id", "ASC"],
+      [{ model: Option, as: "options" }, "position", "ASC"],
+      [{ model: Option, as: "options" }, "id", "ASC"],
+    ],
+    transaction,
+  });
 
 /**
- * Create a new question set
+ * Create a new lesson
  */
 
-const createQuestionSet = async (req, res) => {
+const createLesson = async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     return res.status(422).json({
@@ -18,27 +67,37 @@ const createQuestionSet = async (req, res) => {
   }
 
   try {
-    const { title, description, youtubeLink, status } = req.body;
+    const {
+      title,
+      description,
+      videoUrl,
+      status,
+      topic,
+      defaultDifficulty,
+    } = req.body;
 
     // sort order logic auto generate, max sort order + 1
     let sortOrder = 1;
-    const maxSortOrder = await QuestionSet.max("sortOrder");
+    const maxSortOrder = await Lesson.max("sortOrder");
     if (maxSortOrder) {
       sortOrder = maxSortOrder + 1;
     }
 
-    const newQuestionSet = await QuestionSet.create({
+    const newLesson = await Lesson.create({
       title,
       description,
-      youtubeLink,
+      videoUrl,
       status,
       sortOrder,
+      topic,
+      defaultDifficulty,
+      createdBy: req.user.id,
     });
 
     res.status(201).json({
       success: true,
-      message: "Question set created successfully",
-      questionSet: newQuestionSet,
+      message: "Lesson created successfully",
+      lesson: newLesson,
     });
   } catch (error) {
     res.status(500).json({
@@ -50,12 +109,12 @@ const createQuestionSet = async (req, res) => {
 };
 
 /**
- * Get all question sets
+ * Get all lessons
  */
 
-const getAllQuestionSets = async (req, res) => {
+const getAllLessons = async (req, res) => {
   try {
-    const questionSets = await QuestionSet.findAll({
+    const lessons = await Lesson.findAll({
       attributes: {
         include: [
           [
@@ -71,12 +130,12 @@ const getAllQuestionSets = async (req, res) => {
           attributes: [],
         },
       ],
-      group: ["QuestionSet.id"],
+      group: ["Lesson.id"],
       order: [["createdAt", "DESC"]],
     });
     res.status(200).json({
       success: true,
-      questionSets,
+      lessons,
     });
   } catch (error) {
     res.status(500).json({
@@ -88,24 +147,24 @@ const getAllQuestionSets = async (req, res) => {
 };
 
 /**
- * Delete a question set
+ * Delete a lesson
  */
 
-const deleteQuestionSet = async (req, res) => {
+const deleteLesson = async (req, res) => {
   try {
-    const { id } = req.params;
-    const questionSet = await QuestionSet.findByPk(id);
-    if (!questionSet) {
+    const { lessonId } = req.params;
+    const lesson = await Lesson.findByPk(lessonId);
+    if (!lesson) {
       return res.status(404).json({
         success: false,
-        message: "Question set not found",
+        message: "Lesson not found",
       });
     }
 
-    await questionSet.destroy();
+    await lesson.destroy();
     res.status(200).json({
       success: true,
-      message: "Question set deleted successfully",
+      message: "Lesson deleted successfully",
     });
   } catch (error) {
     res.status(500).json({
@@ -117,14 +176,14 @@ const deleteQuestionSet = async (req, res) => {
 };
 
 /**
- * Get A question set by ID
+ * Get A lesson by ID
  */
 
-const getQuestionSetById = async (req, res) => {
+const getLessonById = async (req, res) => {
   try {
-    const { id } = req.params;
-    // get a question set by id including questions and options
-    const questionSetWithDetails = await QuestionSet.findByPk(id, {
+    const { lessonId } = req.params;
+    // get a lesson by id including questions and options
+    const lessonWithDetails = await Lesson.findByPk(lessonId, {
       include: {
         model: Question,
         as: "questions",
@@ -133,17 +192,33 @@ const getQuestionSetById = async (req, res) => {
           as: "options",
         },
       },
+      order: [
+        [{ model: Question, as: "questions" }, "position", "ASC"],
+        [{ model: Question, as: "questions" }, "id", "ASC"],
+        [
+          { model: Question, as: "questions" },
+          { model: Option, as: "options" },
+          "position",
+          "ASC",
+        ],
+        [
+          { model: Question, as: "questions" },
+          { model: Option, as: "options" },
+          "id",
+          "ASC",
+        ],
+      ],
     });
-    if (!questionSetWithDetails) {
+    if (!lessonWithDetails) {
       return res.status(404).json({
         success: false,
-        message: "Question set not found",
+        message: "Lesson not found",
       });
     }
 
     res.status(200).json({
       success: true,
-      questionSet: questionSetWithDetails,
+      lesson: lessonWithDetails,
     });
   } catch (error) {
     res.status(500).json({
@@ -155,12 +230,12 @@ const getQuestionSetById = async (req, res) => {
 };
 
 /**
- * Update a question set
+ * Update a lesson
  */
-const updateQuestionSet = async (req, res) => {
+const updateLesson = async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
-    return res.status(422).json({
+    return res.status(409).json({
       success: false,
       message: "Validation failed",
       errors: errors.array(),
@@ -168,28 +243,74 @@ const updateQuestionSet = async (req, res) => {
   }
 
   try {
-    const { id } = req.params;
-    const { title, description, youtubeLink, status } = req.body;
+    const { lessonId } = req.params;
+    const {
+      title,
+      description,
+      videoUrl,
+      status,
+      topic,
+      defaultDifficulty,
+    } = req.body;
 
-    const questionSet = await QuestionSet.findByPk(id);
+    const lesson = await Lesson.findByPk(lessonId);
 
-    if (!questionSet) {
+    if (!lesson) {
       return res.status(404).json({
         success: false,
-        message: "Question set not found",
+        message: "Lesson not found",
       });
     }
 
-    questionSet.title = title || questionSet.title;
-    questionSet.description = description || questionSet.description;
-    questionSet.youtubeLink = youtubeLink || questionSet.youtubeLink;
-    questionSet.status = status || questionSet.status;
-    await questionSet.save();
+    const editingFields = [
+      "title",
+      "description",
+      "videoUrl",
+      "topic",
+      "defaultDifficulty",
+    ];
+    const isEditing = editingFields.some((field) =>
+      hasRequestField(req.body, field),
+    );
+    if (
+      lesson.status === "published" &&
+      (isEditing || (req.body.status && req.body.status !== "draft"))
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "Unpublish the lesson before editing it",
+      });
+    }
+    if (hasRequestField(req.body, "title")) lesson.title = title;
+    if (hasRequestField(req.body, "description")) {
+      lesson.description = description;
+    }
+    if (hasRequestField(req.body, "videoUrl")) lesson.videoUrl = videoUrl;
+    if (hasRequestField(req.body, "status")) {
+      if (status === "published" && lesson.status !== "published") {
+        const questions = await getLessonQuestions(lessonId);
+        const readiness = validatePublishReadiness(lesson, questions);
+        if (!readiness.ready) {
+          return res.status(409).json({
+            success: false,
+            message: "Lesson is not ready to publish",
+            errors: readiness.problems,
+          });
+        }
+        lesson.publishedAt = lesson.publishedAt || new Date();
+      }
+      lesson.status = status;
+    }
+    if (hasRequestField(req.body, "topic")) lesson.topic = topic;
+    if (hasRequestField(req.body, "defaultDifficulty")) {
+      lesson.defaultDifficulty = defaultDifficulty;
+    }
+    await lesson.save();
 
     res.status(200).json({
       success: true,
-      message: "Question set updated successfully",
-      questionSet,
+      message: "Lesson updated successfully",
+      lesson,
     });
   } catch (error) {
     res.status(500).json({
@@ -201,62 +322,91 @@ const updateQuestionSet = async (req, res) => {
 };
 
 /**
- * Create a question in a question set
+ * Create a question in a lesson
  */
 const createQuestion = async (req, res) => {
   const errors = validationResult(req);
 
   if (!errors.isEmpty()) {
-    return res.status(422).json({
+    return res.status(409).json({
       success: false,
       message: "Validation failed",
       errors: errors.array(),
     });
   }
 
-  const t = await sequelize.transaction();
+  const { questionText, questionType, referenceAnswer, options } = req.body;
+  const integrity = validateQuestionIntegrity({
+    questionText,
+    questionType,
+    referenceAnswer,
+    options,
+  });
+  if (!integrity.valid) {
+    return sendQuestionIntegrityErrors(res, integrity.errors);
+  }
 
   try {
-    const { setId } = req.params;
-    const { questionText, questionType, options } = req.body;
+    const { lessonId } = req.params;
+    const result = await sequelize.transaction(async (transaction) => {
+      const lesson = await Lesson.findByPk(lessonId, { transaction });
+      if (!lesson) return { notFound: true };
+      if (lesson.status === "published") return { published: true };
 
-    const questionSet = await QuestionSet.findByPk(setId);
-    if (!questionSet) {
+      const maxPosition = await Question.max("position", {
+        where: { lessonId },
+        transaction,
+      });
+      const question = await Question.create(
+        {
+          lessonId,
+          questionText,
+          questionType,
+          explanation: req.body.explanation,
+          referenceAnswer,
+          source: "manual",
+          difficulty: req.body.difficulty,
+          position:
+            req.body.position ?? (maxPosition == null ? 1 : maxPosition + 1),
+        },
+        { transaction },
+      );
+
+      for (const [index, option] of (options || []).entries()) {
+        await Option.create(
+          {
+            questionId: question.id,
+            optionText: option.optionText,
+            isCorrect: option.isCorrect,
+            position: index + 1,
+          },
+          { transaction },
+        );
+      }
+
+      return { question };
+    });
+
+    if (result.notFound) {
       return res.status(404).json({
         success: false,
-        message: "Question set not found",
+        message: "Lesson not found",
+      });
+    }
+    if (result.published) {
+      return res.status(409).json({
+        success: false,
+        message: "Unpublish the lesson before editing its questions",
       });
     }
 
-    const newQuestion = await Question.create(
-      {
-        questionSetId: setId,
-        questionText,
-        questionType,
-      },
-      { transaction: t },
-    );
-
-    for (const option of options) {
-      await Option.create(
-        {
-          questionId: newQuestion.id,
-          optionText: option.optionText,
-          isCorrect: option.isCorrect,
-        },
-        { transaction: t },
-      );
-    }
-
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Question created successfully",
-      question: newQuestion,
+      question: result.question,
     });
-    await t.commit();
   } catch (error) {
-    await t.rollback();
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Server error",
       error: error.message,
@@ -265,23 +415,29 @@ const createQuestion = async (req, res) => {
 };
 
 /**
- * Get all question by question set ID
+ * Get all question by lesson ID
  */
-const getQuestionsBySetId = async (req, res) => {
+const getQuestionsByLessonId = async (req, res) => {
   try {
-    const { setId } = req.params;
+    const { lessonId } = req.params;
 
-    const questionSet = await QuestionSet.findByPk(setId);
-    if (!questionSet) {
+    const lesson = await Lesson.findByPk(lessonId);
+    if (!lesson) {
       return res.status(404).json({
         success: false,
-        message: "Question set not found",
+        message: "Lesson not found",
       });
     }
 
     const questions = await Question.findAll({
-      where: { questionSetId: setId },
+      where: { lessonId: lessonId },
       include: { model: Option, as: "options" },
+      order: [
+        ["position", "ASC"],
+        ["id", "ASC"],
+        [{ model: Option, as: "options" }, "position", "ASC"],
+        [{ model: Option, as: "options" }, "id", "ASC"],
+      ],
     });
 
     res.status(200).json({
@@ -298,7 +454,7 @@ const getQuestionsBySetId = async (req, res) => {
 };
 
 /**
- * Update a question in a question set
+ * Update a question in a lesson
  */
 
 const updateQuestion = async (req, res) => {
@@ -312,60 +468,133 @@ const updateQuestion = async (req, res) => {
     });
   }
 
-  try {
-    const result = await sequelize.transaction(async (t) => {
-      const { setId, questionId } = req.params;
-      const { questionText, questionType, options } = req.body;
+  const {
+    questionText,
+    questionType,
+    explanation,
+    referenceAnswer,
+    difficulty,
+    position,
+    options,
+  } = req.body;
 
-      const questionSet = await QuestionSet.findByPk(setId);
-      if (!questionSet) {
-        return res.status(404).json({
-          success: false,
-          message: "Question set not found",
-        });
+  try {
+    const result = await sequelize.transaction(async (transaction) => {
+      const { lessonId, questionId } = req.params;
+
+      const lesson = await Lesson.findByPk(lessonId, { transaction });
+      if (!lesson) {
+        return { notFound: "Lesson" };
       }
+      if (lesson.status === "published") return { published: true };
 
       const question = await Question.findOne({
-        where: { id: questionId, questionSetId: setId },
+        where: { id: questionId, lessonId: lessonId },
+        include: { model: Option, as: "options" },
+        transaction,
       });
 
       if (!question) {
-        return res.status(404).json({
-          success: false,
-          message: "Question not found",
+        return { notFound: "Question" };
+      }
+      if (lesson.status === "published") return { published: true };
+      if (
+        hasRequestField(req.body, "options") &&
+        (await hasRecordedAnswers(questionId, transaction))
+      ) {
+        return { answered: true };
+      }
+
+      const nextQuestion = {
+        questionText: hasRequestField(req.body, "questionText")
+          ? questionText
+          : question.questionText,
+        questionType: hasRequestField(req.body, "questionType")
+          ? questionType
+          : question.questionType,
+        referenceAnswer: hasRequestField(req.body, "referenceAnswer")
+          ? referenceAnswer
+          : question.referenceAnswer,
+        options: hasRequestField(req.body, "options")
+          ? options
+          : question.options || [],
+      };
+      const integrity = validateQuestionIntegrity(nextQuestion);
+      if (!integrity.valid) return { validationErrors: integrity.errors };
+
+      if (hasRequestField(req.body, "questionText")) {
+        question.questionText = questionText;
+      }
+      if (hasRequestField(req.body, "questionType")) {
+        question.questionType = questionType;
+      }
+      if (hasRequestField(req.body, "explanation")) {
+        question.explanation = explanation;
+      }
+      if (hasRequestField(req.body, "referenceAnswer")) {
+        question.referenceAnswer = referenceAnswer;
+      }
+      if (hasRequestField(req.body, "difficulty")) {
+        question.difficulty = difficulty;
+      }
+      if (hasRequestField(req.body, "position")) {
+        question.position = position;
+      }
+      await question.save({ transaction });
+
+      if (hasRequestField(req.body, "options")) {
+        await Option.destroy({
+          where: { questionId },
+          force: true,
+          individualHooks: true,
+          transaction,
         });
+
+        for (const [index, option] of (options || []).entries()) {
+          await Option.create(
+            {
+              questionId,
+              optionText: option.optionText,
+              isCorrect: option.isCorrect,
+              position: index + 1,
+            },
+            { transaction },
+          );
+        }
       }
 
-      question.questionText = questionText;
-      question.questionType = questionType;
-      await question.save({ transaction: t });
+      return { question };
+    });
 
-      await Option.destroy({
-        where: { questionId: questionId },
-        force: true,
-        individualHooks: true,
-        transaction: t,
+    if (result.notFound) {
+      return res.status(404).json({
+        success: false,
+        message: `${result.notFound} not found`,
       });
-
-      for (const option of options) {
-        await Option.create(
-          {
-            questionId: questionId,
-            optionText: option.optionText,
-            isCorrect: option.isCorrect,
-          },
-          { transaction: t },
-        );
-      }
-
-      res.status(200).json({
-        success: true,
-        message: "Question updated successfully",
-        question,
+    }
+    if (result.validationErrors) {
+      return sendQuestionIntegrityErrors(res, result.validationErrors);
+    }
+    if (result.published) {
+      return res.status(409).json({
+        success: false,
+        message: "Unpublish the lesson before editing its questions",
       });
+    }
+    if (result.answered) {
+      return res.status(409).json({
+        success: false,
+        message: "Options cannot be replaced after a question has been answered",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Question updated successfully",
+      question: result.question,
     });
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Server error",
       error: error.message,
@@ -373,51 +602,263 @@ const updateQuestion = async (req, res) => {
   }
 };
 
-/** Delete a question in a question set */
+/** Delete a question in a lesson */
 const deleteQuestion = async (req, res) => {
-  const t = await sequelize.transaction();
-
   try {
-    const { setId, questionId } = req.params;
+    const { lessonId, questionId } = req.params;
+    const result = await sequelize.transaction(async (transaction) => {
+      const lesson = await Lesson.findByPk(lessonId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!lesson) return { notFound: "Lesson" };
+      if (lesson.status === "published") return { published: true };
+      const question = await Question.findOne({
+        where: { id: questionId, lessonId },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!question) return { notFound: "Question" };
+      if (await hasRecordedAnswers(questionId, transaction)) {
+        return { answered: true };
+      }
+      await question.destroy({ individualHooks: true, transaction });
+      return { deleted: true };
+    });
 
-    const questionSet = await QuestionSet.findByPk(setId);
-
-    if (!questionSet) {
+    if (result.notFound) {
       return res.status(404).json({
         success: false,
-        message: "Question set not found",
+        message: `${result.notFound} not found`,
+      });
+    }
+    if (result.published || result.answered) {
+      return res.status(409).json({
+        success: false,
+        message: result.published
+          ? "Unpublish the lesson before editing its questions"
+          : "A question with recorded answers cannot be deleted",
       });
     }
 
-    const question = await Question.findOne({
-      where: { id: questionId, questionSetId: setId },
-    });
-
-    if (!question) {
-      return res.status(404).json({
-        success: false,
-        message: "Question not found",
-      });
-    }
-
-    await question.destroy({
-      individualHooks: true,
-      transaction: t,
-    });
-
-    await t.commit();
-
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: "Question deleted successfully",
     });
   } catch (error) {
-    await t.rollback();
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Server error",
       error: error.message,
     });
+  }
+};
+
+const publishLesson = async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(422).json({
+      success: false,
+      message: "Validation failed",
+      errors: errors.array(),
+    });
+  }
+  try {
+    const result = await sequelize.transaction(async (transaction) => {
+      const lesson = await Lesson.findByPk(req.params.lessonId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!lesson) return { notFound: true };
+      if (lesson.status !== "published") {
+        const questions = await getLessonQuestions(lesson.id, transaction);
+        const readiness = validatePublishReadiness(lesson, questions);
+        if (!readiness.ready) return { problems: readiness.problems };
+        lesson.status = "published";
+        lesson.publishedAt = lesson.publishedAt || new Date();
+        await lesson.save({ transaction });
+      }
+      return { lesson };
+    });
+    if (result.notFound) {
+      return res.status(404).json({ success: false, message: "Lesson not found" });
+    }
+    if (result.problems) {
+      return res.status(409).json({
+        success: false,
+        message: "Lesson is not ready to publish",
+        errors: result.problems,
+      });
+    }
+    return res.status(200).json({ success: true, lesson: result.lesson });
+  } catch (error) {
+    console.error(
+      JSON.stringify({ event: "lesson_publish_failed", error: error?.name }),
+    );
+    return res.status(500).json({ success: false, message: "Server error" });
+  }
+};
+
+const getLessonAnalytics = async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(422).json({
+      success: false,
+      message: "Validation failed",
+      errors: errors.array(),
+    });
+  }
+  const lessonId = Number(req.params.lessonId);
+  try {
+    const lesson = await Lesson.findByPk(lessonId, {
+      attributes: ["id"],
+    });
+    if (!lesson) {
+      return res.status(404).json({
+        success: false,
+        message: "Lesson not found",
+        errors: [],
+      });
+    }
+
+    const [attempts] = await sequelize.query(
+      `SELECT COUNT(*) AS started,
+        SUM(CASE WHEN is_submitted = 1 THEN 1 ELSE 0 END) AS completed,
+        AVG(CASE WHEN is_submitted = 1
+          THEN score / NULLIF(total_questions, 0) END) AS averageScore
+       FROM attempts
+       WHERE lesson_id = :lessonId AND deleted_at IS NULL`,
+      { replacements: { lessonId }, type: QueryTypes.SELECT },
+    );
+    const questions = await sequelize.query(
+      `SELECT q.id AS questionId,
+        COUNT(a.id) AS answered,
+        COALESCE(SUM(CASE
+          WHEN a.id IS NOT NULL
+            AND COALESCE(aa.is_correct, aa.score >= 80, 0) = 1
+          THEN 1 ELSE 0
+        END) / NULLIF(COUNT(a.id), 0), 0) AS accuracy
+       FROM questions q
+       LEFT JOIN attempt_answers aa
+         ON aa.question_id = q.id
+         AND aa.answered_at IS NOT NULL
+         AND aa.deleted_at IS NULL
+       LEFT JOIN attempts a
+         ON a.id = aa.attempt_id
+         AND a.deleted_at IS NULL
+         AND a.lesson_id = :lessonId
+       WHERE q.lesson_id = :lessonId AND q.deleted_at IS NULL
+       GROUP BY q.id
+       ORDER BY q.position ASC, q.id ASC`,
+      { replacements: { lessonId }, type: QueryTypes.SELECT },
+    );
+    const mostMissedRows = await sequelize.query(
+      `SELECT q.id AS questionId,
+        COALESCE(SUM(CASE
+          WHEN a.id IS NOT NULL
+            AND COALESCE(aa.is_correct, aa.score >= 80, 0) = 1
+          THEN 1 ELSE 0
+        END) / NULLIF(COUNT(a.id), 0), 0) AS accuracy
+       FROM questions q
+       LEFT JOIN attempt_answers aa
+         ON aa.question_id = q.id
+         AND aa.answered_at IS NOT NULL
+         AND aa.deleted_at IS NULL
+       LEFT JOIN attempts a
+         ON a.id = aa.attempt_id
+         AND a.deleted_at IS NULL
+         AND a.lesson_id = :lessonId
+       WHERE q.lesson_id = :lessonId AND q.deleted_at IS NULL
+       GROUP BY q.id
+       HAVING COUNT(a.id) > 0
+       ORDER BY accuracy ASC, q.id ASC
+       LIMIT 5`,
+      { replacements: { lessonId }, type: QueryTypes.SELECT },
+    );
+    const optionRows = await sequelize.query(
+      `SELECT aa.question_id AS questionId,
+        aa.selected_option_id AS optionId,
+        COUNT(*) AS count
+       FROM attempt_answers aa
+       INNER JOIN attempts a
+         ON a.id = aa.attempt_id AND a.deleted_at IS NULL
+       INNER JOIN questions q
+         ON q.id = aa.question_id
+         AND q.lesson_id = a.lesson_id
+         AND q.deleted_at IS NULL
+       WHERE a.lesson_id = :lessonId
+         AND aa.answered_at IS NOT NULL
+         AND aa.selected_option_id IS NOT NULL
+         AND aa.deleted_at IS NULL
+       GROUP BY aa.question_id, aa.selected_option_id
+       ORDER BY aa.question_id ASC, aa.selected_option_id ASC`,
+      { replacements: { lessonId }, type: QueryTypes.SELECT },
+    );
+    const optionsByQuestion = new Map();
+    for (const row of optionRows) {
+      const entries = optionsByQuestion.get(Number(row.questionId)) || [];
+      entries.push({
+        optionId: Number(row.optionId),
+        count: Number(row.count),
+      });
+      optionsByQuestion.set(Number(row.questionId), entries);
+    }
+    const questionStats = questions.map((row) => {
+      const answered = Number(row.answered);
+      return {
+        questionId: Number(row.questionId),
+        accuracy: Number(row.accuracy),
+        answered,
+        optionDistribution: optionsByQuestion.get(Number(row.questionId)) || [],
+      };
+    });
+    return res.status(200).json({
+      success: true,
+      data: {
+        lessonId,
+        attempts: {
+          started: Number(attempts.started || 0),
+          completed: Number(attempts.completed || 0),
+        },
+        averageScore: Number(attempts.averageScore || 0),
+        questions: questionStats,
+        mostMissed: mostMissedRows.map((row) => Number(row.questionId)),
+      },
+    });
+  } catch (error) {
+    console.error(
+      JSON.stringify({ event: "lesson_analytics_failed", error: error?.name }),
+    );
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load lesson analytics",
+      errors: [],
+    });
+  }
+};
+
+const unpublishLesson = async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(422).json({
+      success: false,
+      message: "Validation failed",
+      errors: errors.array(),
+    });
+  }
+  try {
+    const lesson = await Lesson.findByPk(req.params.lessonId);
+    if (!lesson) {
+      return res.status(404).json({ success: false, message: "Lesson not found" });
+    }
+    lesson.status = "draft";
+    await lesson.save();
+    return res.status(200).json({ success: true, lesson });
+  } catch (error) {
+    console.error(
+      JSON.stringify({ event: "lesson_unpublish_failed", error: error?.name }),
+    );
+    return res.status(500).json({ success: false, message: "Server error" });
   }
 };
 
@@ -619,7 +1060,7 @@ const getAttemptStats = async (req, res) => {
       where: { isSubmitted: true },
     });
 
-    // Get recent 5 attempts with user and question set details
+    // Get recent 5 attempts with user and lesson details
     const recentAttempts = await Attempt.findAll({
       where: { isSubmitted: true },
       include: [
@@ -629,8 +1070,8 @@ const getAttemptStats = async (req, res) => {
           attributes: ["id", "firstName", "lastName", "email"],
         },
         {
-          model: QuestionSet,
-          as: "questionSet",
+          model: Lesson,
+          as: "lesson",
           attributes: ["id", "title"],
         },
       ],
@@ -653,11 +1094,11 @@ const getAttemptStats = async (req, res) => {
 };
 
 /**
- * Get all attempts with stats grouped by question set
+ * Get all attempts with stats grouped by lesson
  */
 const getAllAttempts = async (req, res) => {
   try {
-    // Get all submitted attempts with user and question set details
+    // Get all submitted attempts with user and lesson details
     const attempts = await Attempt.findAll({
       where: { isSubmitted: true },
       include: [
@@ -667,8 +1108,8 @@ const getAllAttempts = async (req, res) => {
           attributes: ["id", "firstName", "lastName", "email"],
         },
         {
-          model: QuestionSet,
-          as: "questionSet",
+          model: Lesson,
+          as: "lesson",
           attributes: ["id", "title"],
           include: [
             {
@@ -684,7 +1125,7 @@ const getAllAttempts = async (req, res) => {
 
     // Map attempts to include totalQuestions and percentage
     const attemptsWithPercentage = attempts.map((attempt) => {
-      const totalQuestions = attempt.questionSet?.questions?.length || 0;
+      const totalQuestions = attempt.lesson?.questions?.length || 0;
       const percentage =
         totalQuestions > 0
           ? Math.round((attempt.score / totalQuestions) * 100)
@@ -692,7 +1133,7 @@ const getAllAttempts = async (req, res) => {
       return {
         id: attempt.id,
         userId: attempt.userId,
-        questionSetId: attempt.questionSetId,
+        lessonId: attempt.lessonId,
         score: attempt.score,
         totalQuestions,
         percentage,
@@ -701,34 +1142,34 @@ const getAllAttempts = async (req, res) => {
         createdAt: attempt.createdAt,
         updatedAt: attempt.updatedAt,
         user: attempt.user,
-        questionSet: {
-          id: attempt.questionSet?.id,
-          title: attempt.questionSet?.title,
+        lesson: {
+          id: attempt.lesson?.id,
+          title: attempt.lesson?.title,
         },
       };
     });
 
-    // Calculate stats per question set from the attempts data
+    // Calculate stats per lesson from the attempts data
     const statsMap = new Map();
 
     for (const attempt of attempts) {
-      const qsId = attempt.questionSetId;
-      const totalQuestions = attempt.questionSet?.questions?.length || 0;
+      const lessonId = attempt.lessonId;
+      const totalQuestions = attempt.lesson?.questions?.length || 0;
 
-      if (!statsMap.has(qsId)) {
-        statsMap.set(qsId, {
-          questionSetId: qsId,
+      if (!statsMap.has(lessonId)) {
+        statsMap.set(lessonId, {
+          lessonId: lessonId,
           totalAttempts: 0,
           totalScore: 0,
           totalQuestions,
-          questionSet: {
-            id: attempt.questionSet?.id,
-            title: attempt.questionSet?.title,
+          lesson: {
+            id: attempt.lesson?.id,
+            title: attempt.lesson?.title,
           },
         });
       }
 
-      const stat = statsMap.get(qsId);
+      const stat = statsMap.get(lessonId);
       stat.totalAttempts += 1;
       stat.totalScore += attempt.score || 0;
     }
@@ -744,18 +1185,18 @@ const getAllAttempts = async (req, res) => {
           : 0;
 
       return {
-        questionSetId: stat.questionSetId,
+        lessonId: stat.lessonId,
         totalAttempts: stat.totalAttempts,
         totalQuestions: stat.totalQuestions,
         averageScore: averagePercentage,
-        questionSet: stat.questionSet,
+        lesson: stat.lesson,
       };
     });
 
     res.status(200).json({
       success: true,
       attempts: attemptsWithPercentage,
-      questionSetStats: statsWithPercentage,
+      lessonStats: statsWithPercentage,
       total: attempts.length,
     });
   } catch (error) {
@@ -768,15 +1209,18 @@ const getAllAttempts = async (req, res) => {
 };
 
 module.exports = {
-  createQuestionSet,
-  getAllQuestionSets,
-  deleteQuestionSet,
-  updateQuestionSet,
+  createLesson,
+  getAllLessons,
+  deleteLesson,
+  updateLesson,
   createQuestion,
   updateQuestion,
   deleteQuestion,
-  getQuestionSetById,
-  getQuestionsBySetId,
+  publishLesson,
+  getLessonAnalytics,
+  unpublishLesson,
+  getLessonById,
+  getQuestionsByLessonId,
   getAllStudents,
   getUserById,
   updateUser,

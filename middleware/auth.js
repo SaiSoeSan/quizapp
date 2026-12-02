@@ -10,6 +10,8 @@ const generateToken = (userId) => {
   });
 };
 
+const roleLabels = { admin: "Admins", student: "Students" };
+
 const authenticate = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
@@ -45,31 +47,31 @@ const authenticate = async (req, res, next) => {
   }
 };
 
-const adminOnly = (req, res, next) => {
-  if (req.user && req.user.role === "admin") {
-    next();
-  } else {
+const requireRole = (role) => {
+  const roleLabel = roleLabels[role] || role;
+  const message = roleLabels[role]
+    ? `Forbidden. ${roleLabel} only.`
+    : `Forbidden. ${roleLabel} role required.`;
+
+  return (req, res, next) => {
+    if (req.user && req.user.role === role) {
+      return next();
+    }
+
     return res.status(403).json({
       success: false,
-      message: "Forbidden. Admins only.",
+      message,
     });
-  }
+  };
 };
 
-const studentOnly = (req, res, next) => {
-  if (req.user && req.user.role === "student") {
-    next();
-  } else {
-    return res.status(403).json({
-      success: false,
-      message: "Forbidden. Students only.",
-    });
-  }
-};
+const adminOnly = requireRole("admin");
+const studentOnly = requireRole("student");
 
 module.exports = {
   generateToken,
   authenticate,
+  requireRole,
   adminOnly,
   studentOnly,
 };

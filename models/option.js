@@ -32,6 +32,11 @@ module.exports = (sequelize, DataTypes) => {
         defaultValue: false,
         field: "is_correct",
       },
+      position: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 0,
+      },
     },
     {
       sequelize,

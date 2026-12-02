@@ -85,7 +85,39 @@ const validateQuizOutput = (output, expected) => {
   };
 };
 
+const validateSingleQuestion = (question) => {
+  if (!question || typeof question !== "object" || Array.isArray(question)) {
+    return { valid: false, data: null };
+  }
+
+  const isTooLong = (value, limit) =>
+    typeof value === "string" && value.trim().length > limit;
+  if (
+    isTooLong(question.question, LIMITS.question) ||
+    isTooLong(question.explanation, LIMITS.explanation) ||
+    isTooLong(question.correctAnswer, LIMITS.option) ||
+    (Array.isArray(question.options) &&
+      question.options.some((option) => isTooLong(option, LIMITS.option)))
+  ) {
+    return { valid: false, data: null };
+  }
+
+  const validation = validateQuizOutput(
+    { questions: [question] },
+    { topic: "", numberOfQuestions: 1, difficulty: "beginner" },
+  );
+  if (!validation.valid) {
+    return { valid: false, data: null };
+  }
+
+  return {
+    valid: true,
+    data: validation.data.questions[0],
+  };
+};
+
 module.exports = {
   LIMITS,
   validateQuizOutput,
+  validateSingleQuestion,
 };

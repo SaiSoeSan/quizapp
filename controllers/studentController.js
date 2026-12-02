@@ -1,19 +1,12 @@
-const {
-  QuestionSet,
-  Question,
-  Option,
-  Attempt,
-  AttemptAnswer,
-} = require("../models");
-const { validationResult } = require("express-validator");
+const { Lesson, Question, Attempt } = require("../models");
 
 const getDashboard = async (req, res) => {
   try {
     const userId = req.user.id;
 
-    // 1) Load all active question sets with their questions
-    const questionSets = await QuestionSet.findAll({
-      where: { status: "active" },
+    // 1) Load all published lessons with their questions
+    const lessons = await Lesson.findAll({
+      where: { status: "published" },
       include: [
         {
           model: Question,
@@ -27,48 +20,48 @@ const getDashboard = async (req, res) => {
       ],
     });
 
-    // 2) Load all attempts for this user (newest first), with question set for activity titles
+    // 2) Load all attempts for this user (newest first), with lesson for activity titles
     const attempts = await Attempt.findAll({
       where: { userId: userId },
       include: [
         {
-          model: QuestionSet,
-          as: "questionSet",
+          model: Lesson,
+          as: "lesson",
           attributes: ["id", "title"],
         },
       ],
       order: [["createdAt", "DESC"]],
     });
 
-    const attemptsBySet = {};
+    const attemptsByLesson = {};
     attempts.forEach((attempt) => {
-      const setId = attempt.questionSetId;
-      if (!attemptsBySet[setId]) {
-        attemptsBySet[setId] = [];
+      const lessonId = attempt.lessonId;
+      if (!attemptsByLesson[lessonId]) {
+        attemptsByLesson[lessonId] = [];
       }
-      attemptsBySet[setId].push(attempt);
+      attemptsByLesson[lessonId].push(attempt);
     });
 
-    const questionSetsMap = {};
-    questionSets.forEach((qs) => {
-      questionSetsMap[qs.id] = qs;
+    const lessonsMap = {};
+    lessons.forEach((lesson) => {
+      lessonsMap[lesson.id] = lesson;
     });
 
-    // 3) Build progress per question set
+    // 3) Build progress per lesson
     const completedPercentages = [];
 
-    const questionSetsWithProgress = questionSets.map((qs) => {
-      const qsAttempts = attemptsBySet[qs.id] || [];
-      const submittedAttempts = qsAttempts.filter(
+    const lessonsWithProgress = lessons.map((lesson) => {
+      const lessonAttempts = attemptsByLesson[lesson.id] || [];
+      const submittedAttempts = lessonAttempts.filter(
         (a) => a.isSubmitted === true,
       );
 
-      const totalQuestions = Array.isArray(qs.questions)
-        ? qs.questions.length
+      const totalQuestions = Array.isArray(lesson.questions)
+        ? lesson.questions.length
         : 0;
 
       let progress = {
-        questionSetId: qs.id,
+        lessonId: lesson.id,
         status: "available",
         totalQuestions,
       };
@@ -83,7 +76,7 @@ const getDashboard = async (req, res) => {
         completedPercentages.push(percentage);
 
         progress = {
-          questionSetId: qs.id,
+          lessonId: lesson.id,
           status: "completed",
           score: percentage,
           totalQuestions,
@@ -91,13 +84,13 @@ const getDashboard = async (req, res) => {
           completedAt: latestSubmitted.submittedAt,
         };
       } else {
-        const inProgressAttempt = qsAttempts.find(
+        const inProgressAttempt = lessonAttempts.find(
           (a) => a.isSubmitted === false,
         );
 
         if (inProgressAttempt) {
           progress = {
-            questionSetId: qs.id,
+            lessonId: lesson.id,
             status: "in_progress",
             totalQuestions,
             attemptId: inProgressAttempt.id,
@@ -106,12 +99,12 @@ const getDashboard = async (req, res) => {
       }
 
       return {
-        id: qs.id,
-        title: qs.title,
-        description: qs.description,
-        sortOrder: qs.sortOrder,
+        id: lesson.id,
+        title: lesson.title,
+        description: lesson.description,
+        sortOrder: lesson.sortOrder,
         totalQuestions,
-        youtubeLink: qs.youtubeLink,
+        videoUrl: lesson.videoUrl,
         progress,
       };
     });
@@ -120,18 +113,18 @@ const getDashboard = async (req, res) => {
     // Only the first non-completed set in sortOrder stays available/in_progress.
     // All later sets become "locked" until previous ones are completed.
     let previousCompleted = true;
-    const gatedQuestionSets = questionSetsWithProgress.map((qs) => {
+    const gatedLessons = lessonsWithProgress.map((lesson) => {
       if (!previousCompleted) {
         return {
-          ...qs,
+          ...lesson,
           progress: {
-            ...qs.progress,
+            ...lesson.progress,
             status: "locked",
           },
         };
       }
 
-      if (qs.progress.status === "completed") {
+      if (lesson.progress.status === "completed") {
         previousCompleted = true;
       } else {
         // First non-completed breaks the chain; it stays available/in_progress,
@@ -139,14 +132,14 @@ const getDashboard = async (req, res) => {
         previousCompleted = false;
       }
 
-      return qs;
+      return lesson;
     });
 
-    const completedQuizzes = gatedQuestionSets.filter(
-      (qs) => qs.progress.status === "completed",
+    const completedQuizzes = gatedLessons.filter(
+      (lesson) => lesson.progress.status === "completed",
     ).length;
 
-    const totalQuizzes = gatedQuestionSets.length;
+    const totalQuizzes = gatedLessons.length;
 
     const averageScore =
       completedPercentages.length > 0
@@ -172,7 +165,7 @@ const getDashboard = async (req, res) => {
       success: true,
       data: {
         stats,
-        questionSets: gatedQuestionSets,
+        lessons: gatedLessons,
       },
     });
   } catch (error) {
@@ -184,63 +177,14 @@ const getDashboard = async (req, res) => {
   }
 };
 
-const startAttempt = async (req, res) => {
-  try {
-    const { setId } = req.params;
-    const userId = req.user.id;
-
-    const questionSet = await QuestionSet.findByPk(setId, {
-      include: {
-        model: Question,
-        as: "questions",
-        include: {
-          model: Option,
-          as: "options",
-          attributes: ["id", "optionText"],
-        },
-        order: [
-          ["id", "ASC"],
-          [{ model: Option, as: "options" }, "id", "ASC"],
-        ],
-      },
-    });
-    if (!questionSet) {
-      return res.status(404).json({
-        success: false,
-        message: "Question set not found",
-      });
-    }
-
-    const newAttempt = await Attempt.create({
-      userId: userId,
-      questionSetId: setId,
-    });
-
-    res.status(201).json({
-      success: true,
-      message: "Attempt started successfully",
-      attempt: {
-        id: newAttempt.id,
-        questionSet: questionSet,
-      },
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: "Failed to start attempt",
-      error: error.message,
-    });
-  }
-};
-
-// Get all question sets with progress (for question sets list page)
-const getQuestionSets = async (req, res) => {
+// Get all lessons with progress (for lessons list page)
+const getLessons = async (req, res) => {
   try {
     const userId = req.user.id;
 
-    // Load all active question sets with their questions
-    const questionSets = await QuestionSet.findAll({
-      where: { status: "active" },
+    // Load all published lessons with their questions
+    const lessons = await Lesson.findAll({
+      where: { status: "published" },
       include: [
         {
           model: Question,
@@ -260,28 +204,28 @@ const getQuestionSets = async (req, res) => {
       order: [["createdAt", "DESC"]],
     });
 
-    const attemptsBySet = {};
+    const attemptsByLesson = {};
     attempts.forEach((attempt) => {
-      const setId = attempt.questionSetId;
-      if (!attemptsBySet[setId]) {
-        attemptsBySet[setId] = [];
+      const lessonId = attempt.lessonId;
+      if (!attemptsByLesson[lessonId]) {
+        attemptsByLesson[lessonId] = [];
       }
-      attemptsBySet[setId].push(attempt);
+      attemptsByLesson[lessonId].push(attempt);
     });
 
-    // Build progress per question set
-    const questionSetsWithProgress = questionSets.map((qs) => {
-      const qsAttempts = attemptsBySet[qs.id] || [];
-      const submittedAttempts = qsAttempts.filter(
+    // Build progress per lesson
+    const lessonsWithProgress = lessons.map((lesson) => {
+      const lessonAttempts = attemptsByLesson[lesson.id] || [];
+      const submittedAttempts = lessonAttempts.filter(
         (a) => a.isSubmitted === true,
       );
 
-      const totalQuestions = Array.isArray(qs.questions)
-        ? qs.questions.length
+      const totalQuestions = Array.isArray(lesson.questions)
+        ? lesson.questions.length
         : 0;
 
       let progress = {
-        questionSetId: qs.id,
+        lessonId: lesson.id,
         status: "available",
         totalQuestions,
       };
@@ -294,7 +238,7 @@ const getQuestionSets = async (req, res) => {
             : 0;
 
         progress = {
-          questionSetId: qs.id,
+          lessonId: lesson.id,
           status: "completed",
           score: percentage,
           totalQuestions,
@@ -302,13 +246,13 @@ const getQuestionSets = async (req, res) => {
           completedAt: latestSubmitted.submittedAt,
         };
       } else {
-        const inProgressAttempt = qsAttempts.find(
+        const inProgressAttempt = lessonAttempts.find(
           (a) => a.isSubmitted === false,
         );
 
         if (inProgressAttempt) {
           progress = {
-            questionSetId: qs.id,
+            lessonId: lesson.id,
             status: "in_progress",
             totalQuestions,
             attemptId: inProgressAttempt.id,
@@ -317,60 +261,60 @@ const getQuestionSets = async (req, res) => {
       }
 
       return {
-        id: qs.id,
-        title: qs.title,
-        description: qs.description,
-        sortOrder: qs.sortOrder,
+        id: lesson.id,
+        title: lesson.title,
+        description: lesson.description,
+        sortOrder: lesson.sortOrder,
         totalQuestions,
-        youtubeLink: qs.youtubeLink,
+        videoUrl: lesson.videoUrl,
         progress,
       };
     });
 
     // Apply locking based on sortOrder (prerequisite chain)
     let previousCompleted = true;
-    const gatedQuestionSets = questionSetsWithProgress.map((qs) => {
+    const gatedLessons = lessonsWithProgress.map((lesson) => {
       if (!previousCompleted) {
         return {
-          ...qs,
+          ...lesson,
           progress: {
-            ...qs.progress,
+            ...lesson.progress,
             status: "locked",
           },
         };
       }
 
-      if (qs.progress.status === "completed") {
+      if (lesson.progress.status === "completed") {
         previousCompleted = true;
       } else {
         previousCompleted = false;
       }
 
-      return qs;
+      return lesson;
     });
 
     return res.status(200).json({
       success: true,
       data: {
-        questionSets: gatedQuestionSets,
+        lessons: gatedLessons,
       },
     });
   } catch (error) {
     return res.status(500).json({
       success: false,
-      message: "Failed to load question sets",
+      message: "Failed to load lessons",
       error: error.message,
     });
   }
 };
 
-// Get single question set with progress (for detail page)
-const getQuestionSetById = async (req, res) => {
+// Get single lesson with progress (for detail page)
+const getLessonById = async (req, res) => {
   try {
-    const { id } = req.params;
+    const { lessonId } = req.params;
     const userId = req.user.id;
 
-    const questionSet = await QuestionSet.findByPk(id, {
+    const lesson = await Lesson.findByPk(lessonId, {
       include: [
         {
           model: Question,
@@ -380,38 +324,38 @@ const getQuestionSetById = async (req, res) => {
       ],
     });
 
-    if (!questionSet) {
+    if (!lesson) {
       return res.status(404).json({
         success: false,
-        message: "Question set not found",
+        message: "Lesson not found",
       });
     }
 
-    if (questionSet.status !== "active") {
+    if (lesson.status !== "published") {
       return res.status(403).json({
         success: false,
-        message: "Question set is not available",
+        message: "Lesson is not available",
       });
     }
 
-    // Get user's attempts for this question set
+    // Get user's attempts for this lesson
     const attempts = await Attempt.findAll({
       where: {
         userId: userId,
-        questionSetId: id,
+        lessonId,
       },
       order: [["createdAt", "DESC"]],
     });
 
-    const totalQuestions = Array.isArray(questionSet.questions)
-      ? questionSet.questions.length
+    const totalQuestions = Array.isArray(lesson.questions)
+      ? lesson.questions.length
       : 0;
 
     const submittedAttempts = attempts.filter((a) => a.isSubmitted === true);
     const inProgressAttempt = attempts.find((a) => a.isSubmitted === false);
 
     let progress = {
-      questionSetId: questionSet.id,
+      lessonId: lesson.id,
       status: "available",
       totalQuestions,
     };
@@ -424,7 +368,7 @@ const getQuestionSetById = async (req, res) => {
           : 0;
 
       progress = {
-        questionSetId: questionSet.id,
+        lessonId: lesson.id,
         status: "completed",
         score: percentage,
         totalQuestions,
@@ -433,7 +377,7 @@ const getQuestionSetById = async (req, res) => {
       };
     } else if (inProgressAttempt) {
       progress = {
-        questionSetId: questionSet.id,
+        lessonId: lesson.id,
         status: "in_progress",
         totalQuestions,
         attemptId: inProgressAttempt.id,
@@ -441,24 +385,24 @@ const getQuestionSetById = async (req, res) => {
     }
 
     // Check if locked (need to check previous sets)
-    const allQuestionSets = await QuestionSet.findAll({
-      where: { status: "active" },
+    const allLessons = await Lesson.findAll({
+      where: { status: "published" },
       order: [["sortOrder", "ASC"]],
     });
 
-    const currentIndex = allQuestionSets.findIndex(
-      (qs) => qs.id === parseInt(id),
+    const currentIndex = allLessons.findIndex(
+      (lesson) => lesson.id === parseInt(lessonId, 10),
     );
     let isLocked = false;
 
     if (currentIndex > 0) {
       // Check if all previous sets are completed
       for (let i = 0; i < currentIndex; i++) {
-        const prevSetId = allQuestionSets[i].id;
+        const prevLessonId = allLessons[i].id;
         const prevAttempts = await Attempt.findAll({
           where: {
             userId: userId,
-            questionSetId: prevSetId,
+            lessonId: prevLessonId,
             isSubmitted: true,
           },
         });
@@ -480,330 +424,19 @@ const getQuestionSetById = async (req, res) => {
     return res.status(200).json({
       success: true,
       data: {
-        id: questionSet.id,
-        title: questionSet.title,
-        description: questionSet.description,
-        sortOrder: questionSet.sortOrder,
+        id: lesson.id,
+        title: lesson.title,
+        description: lesson.description,
+        sortOrder: lesson.sortOrder,
         totalQuestions,
-        youtubeLink: questionSet.youtubeLink,
+        videoUrl: lesson.videoUrl,
         progress,
       },
     });
   } catch (error) {
     return res.status(500).json({
       success: false,
-      message: "Failed to load question set",
-      error: error.message,
-    });
-  }
-};
-
-// Get or create attempt for practice (returns questions)
-const getOrCreateAttempt = async (req, res) => {
-  try {
-    const { setId } = req.params;
-    const userId = req.user.id;
-
-    const questionSet = await QuestionSet.findByPk(setId, {
-      include: {
-        model: Question,
-        as: "questions",
-        include: {
-          model: Option,
-          as: "options",
-          attributes: ["id", "optionText"],
-        },
-        order: [["id", "ASC"]],
-      },
-    });
-
-    if (!questionSet) {
-      return res.status(404).json({
-        success: false,
-        message: "Question set not found",
-      });
-    }
-
-    if (questionSet.status !== "active") {
-      return res.status(403).json({
-        success: false,
-        message: "Question set is not available",
-      });
-    }
-
-    // Check for existing in-progress attempt
-    let attempt = await Attempt.findOne({
-      where: {
-        userId: userId,
-        questionSetId: setId,
-        isSubmitted: false,
-      },
-    });
-
-    if (!attempt) {
-      // Create new attempt
-      attempt = await Attempt.create({
-        userId: userId,
-        questionSetId: setId,
-      });
-    }
-
-    // Format questions for frontend
-    const questions = questionSet.questions.map((q) => ({
-      id: q.id,
-      questionText: q.questionText,
-      questionType: q.questionType,
-      options: q.options.map((opt) => ({
-        id: opt.id,
-        optionText: opt.optionText,
-        isCorrect: opt.isCorrect,
-      })),
-    }));
-
-    // Get existing answers if any
-    const existingAnswers = await AttemptAnswer.findAll({
-      where: { attemptId: attempt.id },
-    });
-
-    const answersMap = {};
-    existingAnswers.forEach((ans) => {
-      answersMap[ans.questionId] = ans.selectedOptionId;
-    });
-
-    return res.status(200).json({
-      success: true,
-      data: {
-        attempt: {
-          id: attempt.id,
-          questionSetId: questionSet.id,
-          userId: userId,
-          status: attempt.isSubmitted ? "submitted" : "in_progress",
-          totalQuestions: questions.length,
-          startedAt: attempt.createdAt,
-        },
-        questionSet: {
-          id: questionSet.id,
-          title: questionSet.title,
-        },
-        questions,
-        existingAnswers: answersMap,
-      },
-    });
-  } catch (error) {
-    return res.status(500).json({
-      success: false,
-      message: "Failed to get or create attempt",
-      error: error.message,
-    });
-  }
-};
-
-// Get attempt result with all answers
-const getAttemptResult = async (req, res) => {
-  try {
-    const { attemptId } = req.params;
-    const userId = req.user.id;
-
-    const attempt = await Attempt.findOne({
-      where: { id: attemptId, userId: userId },
-      include: {
-        model: QuestionSet,
-        as: "questionSet",
-        include: {
-          model: Question,
-          as: "questions",
-          include: {
-            model: Option,
-            as: "options",
-          },
-        },
-      },
-    });
-
-    if (!attempt) {
-      return res.status(404).json({
-        success: false,
-        message: "Attempt not found",
-      });
-    }
-
-    if (!attempt.isSubmitted) {
-      return res.status(400).json({
-        success: false,
-        message: "Attempt has not been submitted yet",
-      });
-    }
-
-    // Get all answers for this attempt
-    const attemptAnswers = await AttemptAnswer.findAll({
-      where: { attemptId: attemptId },
-    });
-
-    const answersMap = {};
-    attemptAnswers.forEach((ans) => {
-      answersMap[ans.questionId] = ans;
-    });
-
-    // Build result with all question details
-    const answers = attempt.questionSet.questions.map((question) => {
-      const answer = answersMap[question.id];
-      const correctOption = question.options.find((opt) => opt.isCorrect);
-
-      return {
-        questionId: question.id,
-        questionText: question.questionText,
-        questionType: question.questionType,
-        selectedOptionId: answer?.selectedOptionId || null,
-        correctOptionId: correctOption?.id || null,
-        isCorrect: answer?.isCorrect || false,
-        options: question.options.map((opt) => ({
-          id: opt.id,
-          text: opt.optionText,
-          isCorrect: opt.isCorrect,
-        })),
-      };
-    });
-
-    const totalQuestions = attempt.questionSet.questions.length;
-    const correctAnswers = attempt.score;
-    const percentage = Math.round((correctAnswers / totalQuestions) * 100);
-
-    return res.status(200).json({
-      success: true,
-      data: {
-        attemptId: attempt.id,
-        score: correctAnswers,
-        totalQuestions,
-        correctAnswers,
-        percentage,
-        passed: percentage >= 70,
-        submittedAt: attempt.submittedAt,
-        answers,
-        questionSet: {
-          id: attempt.questionSet.id,
-          title: attempt.questionSet.title,
-        },
-      },
-    });
-  } catch (error) {
-    return res.status(500).json({
-      success: false,
-      message: "Failed to load attempt result",
-      error: error.message,
-    });
-  }
-};
-
-const submitAttempt = async (req, res) => {
-  try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({
-        success: false,
-        message: "Validation failed",
-        errors: errors.array(),
-      });
-    }
-
-    const { attemptId } = req.params;
-    const { answers } = req.body;
-    const userId = req.user.id;
-
-    const attempt = await Attempt.findOne({
-      where: { id: attemptId, userId: userId },
-      include: {
-        model: QuestionSet,
-        as: "questionSet",
-        include: {
-          model: Question,
-          as: "questions",
-        },
-      },
-    });
-
-    if (!attempt) {
-      return res.status(404).json({
-        success: false,
-        message: "Attempt not found",
-      });
-    }
-
-    if (attempt.isSubmitted) {
-      return res.status(400).json({
-        success: false,
-        message: "Attempt has already been submitted",
-      });
-    }
-
-    let score = 0;
-    let results = [];
-
-    for (const answer of answers) {
-      const { questionId, selectedOptionId } = answer;
-
-      const question = await Question.findByPk(questionId, {
-        include: {
-          model: Option,
-          as: "options",
-        },
-      });
-
-      if (!question) {
-        continue;
-      }
-
-      const selectedOption = question.options.find(
-        (opt) => opt.id === selectedOptionId,
-      );
-
-      const correctOption = question.options.find((opt) => opt.isCorrect);
-      const isCorrect = selectedOption?.isCorrect || false;
-
-      if (isCorrect) score += 1;
-
-      // Save the answer
-      await AttemptAnswer.create({
-        attemptId: attemptId,
-        questionId,
-        selectedOptionId,
-        isCorrect: isCorrect,
-      });
-
-      results.push({
-        questionId,
-        questionText: question.questionText,
-        selectedOption: selectedOption?.optionText || null,
-        correctOption: correctOption?.optionText || null,
-        isCorrect: isCorrect,
-      });
-    }
-
-    await attempt.update({
-      score,
-      isSubmitted: true,
-      submittedAt: new Date(),
-    });
-
-    const totalQuestions = attempt.questionSet.questions.length;
-    const percentage = Math.round((score / totalQuestions) * 100);
-
-    return res.status(200).json({
-      success: true,
-      message: "Attempt submitted successfully",
-      data: {
-        attemptId: attempt.id,
-        score,
-        totalQuestions,
-        correctAnswers: score,
-        percentage,
-        passed: percentage >= 70,
-        submittedAt: attempt.submittedAt,
-      },
-    });
-  } catch (error) {
-    return res.status(500).json({
-      success: false,
-      message: "Failed to submit attempt",
+      message: "Failed to load lesson",
       error: error.message,
     });
   }
@@ -811,10 +444,6 @@ const submitAttempt = async (req, res) => {
 
 module.exports = {
   getDashboard,
-  getQuestionSets,
-  getQuestionSetById,
-  getOrCreateAttempt,
-  getAttemptResult,
-  startAttempt,
-  submitAttempt,
+  getLessons,
+  getLessonById,
 };

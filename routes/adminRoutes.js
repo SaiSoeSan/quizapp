@@ -1,8 +1,11 @@
 const express = require("express");
 const router = express.Router();
-const { body } = require("express-validator");
+const { randomUUID } = require("node:crypto");
+const { body, param } = require("express-validator");
+const rateLimit = require("express-rate-limit");
 const admin = require("../controllers/adminController");
-const { authenticate, adminOnly } = require("../middleware/auth");
+const adminAuthoring = require("../controllers/adminAuthoringController");
+const { authenticate, requireRole } = require("../middleware/auth");
 
 /**
  * @swagger
@@ -11,41 +14,174 @@ const { authenticate, adminOnly } = require("../middleware/auth");
  *   description: Admin management endpoints
  */
 
-router.use([authenticate, adminOnly]);
+router.use(authenticate, requireRole("admin"));
 
 // Validation rules
-const createQuestionSetValidationRules = [
+const createLessonValidationRules = [
   body("title").notEmpty().withMessage("Title is required"),
   body("description").optional().isString(),
-  body("youtubeLink")
+  body("videoUrl")
     .optional({ values: "falsy" })
     .isURL()
     .withMessage("Must be a valid URL"),
   body("status")
     .optional()
-    .isIn(["draft", "active"])
-    .withMessage("Status must be either 'draft' or 'active'"),
+    .isIn(["draft", "published"])
+    .withMessage("Status must be either 'draft' or 'published'"),
+  body("topic").optional({ values: "null" }).isString(),
+  body("defaultDifficulty")
+    .optional({ values: "null" })
+    .isIn(["beginner", "intermediate", "advanced"])
+    .withMessage("Default difficulty must be beginner, intermediate, or advanced"),
+];
+
+const updateLessonValidationRules = [
+  body("title").optional().notEmpty().isString(),
+  body("description").optional().isString(),
+  body("videoUrl")
+    .optional({ values: "falsy" })
+    .isURL()
+    .withMessage("Must be a valid URL"),
+  body("status")
+    .optional()
+    .isIn(["draft", "published"])
+    .withMessage("Status must be either 'draft' or 'published'"),
+  body("topic").optional({ values: "null" }).isString(),
+  body("defaultDifficulty")
+    .optional({ values: "null" })
+    .isIn(["beginner", "intermediate", "advanced"])
+    .withMessage(
+      "Default difficulty must be beginner, intermediate, or advanced",
+    ),
 ];
 
 const createQuestionValidationRules = [
   body("questionText").notEmpty().withMessage("Question text is required"),
   body("questionType")
     .notEmpty()
-    .isIn(["multiple_choice", "true_false"])
-    .withMessage(
-      "Question type must be either 'multiple_choice' or 'true_false'",
-    ),
-  body("options")
-    .isArray({ min: 2 })
-    .withMessage("At least two options are required"),
+    .isIn(["multiple_choice", "free_text"])
+    .withMessage("Question type must be multiple_choice or free_text"),
+  body("options").optional().isArray(),
+  body("options.*.optionText").isString(),
+  body("options.*.isCorrect").isBoolean(),
+  body("explanation").optional({ values: "null" }).isString(),
+  body("referenceAnswer").optional({ values: "null" }).isString(),
+  body("difficulty")
+    .optional({ values: "null" })
+    .isIn(["beginner", "intermediate", "advanced"]),
+  body("position").optional().isInt({ min: 0 }),
+];
 
-  body("options.*.optionText")
-    .notEmpty()
-    .withMessage("Option text is required"),
-  body("options.*.isCorrect")
-    .notEmpty()
-    .isBoolean()
-    .withMessage("Correct option is required"),
+const updateQuestionValidationRules = [
+  body("questionText").optional().isString().notEmpty(),
+  body("questionType")
+    .optional()
+    .isIn(["multiple_choice", "free_text"])
+    .withMessage("Question type must be multiple_choice or free_text"),
+  body("options").optional().isArray(),
+  body("options.*.optionText").isString(),
+  body("options.*.isCorrect").isBoolean(),
+  body("explanation").optional({ values: "null" }).isString(),
+  body("referenceAnswer").optional({ values: "null" }).isString(),
+  body("difficulty")
+    .optional({ values: "null" })
+    .isIn(["beginner", "intermediate", "advanced"]),
+  body("position").optional().isInt({ min: 0 }),
+];
+
+const authoringRequestId = (req, res, next) => {
+  req.requestId = req.headers["x-request-id"] || randomUUID();
+  res.setHeader("X-Request-Id", req.requestId);
+  next();
+};
+
+const createAuthoringRateLimit = (endpoint) =>
+  rateLimit({
+    windowMs: 60 * 1000,
+    limit:
+      Number.parseInt(process.env.AI_ADMIN_GENERATION_RATE_LIMIT_MAX, 10) || 10,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    keyGenerator: (req) => `user:${req.user.id}`,
+    handler: (req, res) => {
+      console.warn(
+        JSON.stringify({
+          outcome: "rate_limited",
+          errorCode: "AI_RATE_LIMIT",
+          requestId: req.requestId,
+          endpoint,
+        }),
+      );
+      return res.status(429).json({
+        success: false,
+        code: "AI_RATE_LIMIT",
+        message: "Too many AI question generation requests",
+        errors: [],
+      });
+    },
+  });
+
+const generateLessonQuestionsRateLimit = createAuthoringRateLimit(
+  "/api/admin/lessons/:lessonId/ai/generate-questions",
+);
+const regenerateStoredQuestionRateLimit = createAuthoringRateLimit(
+  "/api/admin/questions/:questionId/ai/regenerate",
+);
+
+const lessonIdValidation = () => [
+  param("lessonId")
+    .isInt({ min: 1 })
+    .withMessage("Lesson ID must be a positive integer"),
+];
+
+const generateLessonQuestionsValidation = [
+  ...lessonIdValidation(),
+  body("numberOfQuestions")
+    .isInt({ min: 1, max: 20 })
+    .withMessage("Number of questions must be between 1 and 20"),
+  body("difficulty")
+    .optional({ values: "null" })
+    .isIn(["beginner", "intermediate", "advanced"])
+    .withMessage("Difficulty must be beginner, intermediate, or advanced"),
+  body("questionType")
+    .isIn(["multiple_choice", "free_text"])
+    .withMessage("Question type must be multiple_choice or free_text"),
+];
+
+const saveReviewedQuestionsValidation = [
+  ...lessonIdValidation(),
+  body("source")
+    .isIn(["ai", "manual"])
+    .withMessage("Source must be ai or manual"),
+  body("difficulty")
+    .optional({ values: "null" })
+    .isIn(["beginner", "intermediate", "advanced"])
+    .withMessage("Difficulty must be beginner, intermediate, or advanced"),
+  body("questions")
+    .isArray({ min: 1, max: 20 })
+    .withMessage("Provide between 1 and 20 questions"),
+  body("questions.*")
+    .custom(
+      (question) =>
+        question !== null &&
+        typeof question === "object" &&
+        !Array.isArray(question),
+    )
+    .withMessage("Each question must be an object"),
+];
+
+const regenerateStoredQuestionValidation = [
+  param("questionId")
+    .isInt({ min: 1 })
+    .withMessage("Question ID must be a positive integer"),
+  body("reason")
+    .isIn(["unclear", "too_easy", "too_hard", "incorrect", "other"])
+    .withMessage("Reason is invalid"),
+  body("feedback")
+    .optional()
+    .isString()
+    .isLength({ max: 500 })
+    .withMessage("Feedback must be 500 characters or fewer"),
 ];
 
 const createStudentValidationRules = [
@@ -60,9 +196,9 @@ const createStudentValidationRules = [
 
 /**
  * @swagger
- * /api/admin/question-sets:
+ * /api/admin/lessons:
  *   post:
- *     summary: Create a new question set
+ *     summary: Create a new lesson
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
@@ -77,21 +213,28 @@ const createStudentValidationRules = [
  *             properties:
  *               title:
  *                 type: string
- *                 description: Question set title
+ *                 description: Lesson title
  *               description:
  *                 type: string
- *                 description: Question set description (optional)
- *               youtubeLink:
+ *                 description: Lesson description (optional)
+ *               videoUrl:
  *                 type: string
  *                 format: uri
  *                 description: YouTube video link (optional)
  *               status:
  *                 type: string
- *                 enum: [draft, active]
- *                 description: Question set status (optional)
+ *                 enum: [draft, published]
+ *                 description: Lesson status (optional)
+ *               topic:
+ *                 type: string
+ *                 nullable: true
+ *               defaultDifficulty:
+ *                 type: string
+ *                 enum: [beginner, intermediate, advanced]
+ *                 nullable: true
  *     responses:
  *       201:
- *         description: Question set created successfully
+ *         description: Lesson created successfully
  *         content:
  *           application/json:
  *             schema:
@@ -101,7 +244,7 @@ const createStudentValidationRules = [
  *                   type: boolean
  *                 message:
  *                   type: string
- *                 questionSet:
+ *                 lesson:
  *                   type: object
  *       401:
  *         description: Unauthorized
@@ -110,13 +253,13 @@ const createStudentValidationRules = [
  *       500:
  *         description: Server error
  *   get:
- *     summary: Get all question sets
+ *     summary: Get all lessons
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
  *     responses:
  *       200:
- *         description: List of question sets
+ *         description: List of lessons
  *         content:
  *           application/json:
  *             schema:
@@ -124,39 +267,39 @@ const createStudentValidationRules = [
  *               properties:
  *                 success:
  *                   type: boolean
- *                 questionSets:
+ *                 lessons:
  *                   type: array
  *                   items:
  *                     type: object
  *       500:
  *         description: Server error
  */
-// Question Set routes
+// Lesson routes
 router.post(
-  "/question-sets",
-  createQuestionSetValidationRules,
-  admin.createQuestionSet,
+  "/lessons",
+  createLessonValidationRules,
+  admin.createLesson,
 );
-router.get("/question-sets", admin.getAllQuestionSets);
+router.get("/lessons", admin.getAllLessons);
 
 /**
  * @swagger
- * /api/admin/question-sets/{id}:
+ * /api/admin/lessons/{lessonId}:
  *   get:
- *     summary: Get question set by ID with questions and options
+ *     summary: Get lesson by ID with questions and options
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
  *     parameters:
  *       - in: path
- *         name: id
+ *         name: lessonId
  *         required: true
  *         schema:
  *           type: integer
- *         description: Question set ID
+ *         description: Lesson ID
  *     responses:
  *       200:
- *         description: Question set details with questions and options
+ *         description: Lesson details with questions and options
  *         content:
  *           application/json:
  *             schema:
@@ -164,20 +307,20 @@ router.get("/question-sets", admin.getAllQuestionSets);
  *               properties:
  *                 success:
  *                   type: boolean
- *                 questionSet:
+ *                 lesson:
  *                   type: object
  *       404:
- *         description: Question set not found
+ *         description: Lesson not found
  *       500:
  *         description: Server error
  *   put:
- *     summary: Update question set
+ *     summary: Update lesson
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
  *     parameters:
  *       - in: path
- *         name: id
+ *         name: lessonId
  *         required: true
  *         schema:
  *           type: integer
@@ -192,15 +335,22 @@ router.get("/question-sets", admin.getAllQuestionSets);
  *                 type: string
  *               description:
  *                 type: string
- *               youtubeLink:
+ *               videoUrl:
  *                 type: string
  *                 format: uri
  *               status:
  *                 type: string
- *                 enum: [draft, active]
+ *                 enum: [draft, published]
+ *               topic:
+ *                 type: string
+ *                 nullable: true
+ *               defaultDifficulty:
+ *                 type: string
+ *                 enum: [beginner, intermediate, advanced]
+ *                 nullable: true
  *     responses:
  *       200:
- *         description: Question set updated successfully
+ *         description: Lesson updated successfully
  *         content:
  *           application/json:
  *             schema:
@@ -210,28 +360,28 @@ router.get("/question-sets", admin.getAllQuestionSets);
  *                   type: boolean
  *                 message:
  *                   type: string
- *                 questionSet:
+ *                 lesson:
  *                   type: object
  *       404:
- *         description: Question set not found
+ *         description: Lesson not found
  *       422:
  *         description: Validation error
  *       500:
  *         description: Server error
  *   delete:
- *     summary: Delete question set
+ *     summary: Delete lesson
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
  *     parameters:
  *       - in: path
- *         name: id
+ *         name: lessonId
  *         required: true
  *         schema:
  *           type: integer
  *     responses:
  *       200:
- *         description: Question set deleted successfully
+ *         description: Lesson deleted successfully
  *         content:
  *           application/json:
  *             schema:
@@ -242,33 +392,122 @@ router.get("/question-sets", admin.getAllQuestionSets);
  *                 message:
  *                   type: string
  *       404:
- *         description: Question set not found
+ *         description: Lesson not found
  *       500:
  *         description: Server error
  */
-router.get("/question-sets/:id", admin.getQuestionSetById);
-router.delete("/question-sets/:id", admin.deleteQuestionSet);
+router.get("/lessons/:lessonId", admin.getLessonById);
+router.delete("/lessons/:lessonId", admin.deleteLesson);
 router.put(
-  "/question-sets/:id",
-  createQuestionSetValidationRules,
-  admin.updateQuestionSet,
+  "/lessons/:lessonId",
+  updateLessonValidationRules,
+  admin.updateLesson,
 );
-
+router.post(
+  "/lessons/:lessonId/publish",
+  ...lessonIdValidation(),
+  admin.publishLesson,
+);
+router.post(
+  "/lessons/:lessonId/unpublish",
+  ...lessonIdValidation(),
+  admin.unpublishLesson,
+);
 /**
  * @swagger
- * /api/admin/question-sets/{setId}/questions:
+ * /api/admin/lessons/{lessonId}/publish:
  *   post:
- *     summary: Create a question in a question set
+ *     summary: Publish a lesson after readiness checks
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
  *     parameters:
  *       - in: path
- *         name: setId
+ *         name: lessonId
  *         required: true
  *         schema:
  *           type: integer
- *         description: Question set ID
+ *     responses:
+ *       200:
+ *         description: Lesson published
+ *       401:
+ *         description: Authentication required
+ *       403:
+ *         description: Admin role required
+ *       404:
+ *         description: Lesson not found
+ *       409:
+ *         description: Lesson failed readiness checks
+ */
+/**
+ * @swagger
+ * /api/admin/lessons/{lessonId}/unpublish:
+ *   post:
+ *     summary: Unpublish a lesson to allow edits
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: lessonId
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     responses:
+ *       200:
+ *         description: Lesson moved to draft
+ *       401:
+ *         description: Authentication required
+ *       403:
+ *         description: Admin role required
+ *       404:
+ *         description: Lesson not found
+ */
+/**
+ * @swagger
+ * /api/admin/lessons/{lessonId}/analytics:
+ *   get:
+ *     summary: Get SQL-only lesson performance analytics
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: lessonId
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     responses:
+ *       200:
+ *         description: Aggregated lesson statistics without student identifiers
+ *       401:
+ *         description: Authentication required
+ *       403:
+ *         description: Admin role required
+ *       404:
+ *         description: Lesson not found
+ */
+router.get(
+  "/lessons/:lessonId/analytics",
+  ...lessonIdValidation(),
+  admin.getLessonAnalytics,
+);
+
+/**
+ * @swagger
+ * /api/admin/lessons/{lessonId}/questions:
+ *   post:
+ *     summary: Create a question in a lesson
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: lessonId
+ *         required: true
+ *         schema:
+ *           type: integer
+ *         description: Lesson ID
  *     requestBody:
  *       required: true
  *       content:
@@ -278,18 +517,35 @@ router.put(
  *             required:
  *               - questionText
  *               - questionType
- *               - options
  *             properties:
  *               questionText:
  *                 type: string
  *                 description: The question text
  *               questionType:
  *                 type: string
- *                 enum: [multiple_choice, true_false]
+ *                 enum: [multiple_choice, free_text]
  *                 description: Type of question
+ *               explanation:
+ *                 type: string
+ *                 nullable: true
+ *               referenceAnswer:
+ *                 type: string
+ *                 nullable: true
+ *                 description: Required for free_text questions
+ *               difficulty:
+ *                 type: string
+ *                 enum: [beginner, intermediate, advanced]
+ *                 nullable: true
+ *               position:
+ *                 type: integer
+ *               source:
+ *                 type: string
+ *                 enum: [manual, ai]
+ *                 readOnly: true
  *               options:
  *                 type: array
- *                 minItems: 2
+ *                 minItems: 4
+ *                 maxItems: 4
  *                 items:
  *                   type: object
  *                   required:
@@ -317,23 +573,23 @@ router.put(
  *                 question:
  *                   type: object
  *       404:
- *         description: Question set not found
+ *         description: Lesson not found
  *       422:
  *         description: Validation error
  *       500:
  *         description: Server error
  *   get:
- *     summary: Get all questions in a question set
+ *     summary: Get all questions in a lesson
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
  *     parameters:
  *       - in: path
- *         name: setId
+ *         name: lessonId
  *         required: true
  *         schema:
  *           type: integer
- *         description: Question set ID
+ *         description: Lesson ID
  *     responses:
  *       200:
  *         description: List of questions with options
@@ -349,21 +605,256 @@ router.put(
  *                   items:
  *                     type: object
  *       404:
- *         description: Question set not found
+ *         description: Lesson not found
  *       500:
  *         description: Server error
  */
 // Create Question routes
 router.post(
-  "/question-sets/:setId/questions",
+  "/lessons/:lessonId/questions",
   createQuestionValidationRules,
   admin.createQuestion,
 );
-router.get("/question-sets/:setId/questions", admin.getQuestionsBySetId);
+router.get("/lessons/:lessonId/questions", admin.getQuestionsByLessonId);
 
 /**
  * @swagger
- * /api/admin/question-sets/{setId}/questions/{questionId}:
+ * /api/admin/lessons/{lessonId}/ai/generate-questions:
+ *   post:
+ *     summary: Generate lesson question drafts with AI (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: lessonId
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [numberOfQuestions, questionType]
+ *             properties:
+ *               numberOfQuestions:
+ *                 type: integer
+ *                 minimum: 1
+ *                 maximum: 20
+ *               difficulty:
+ *                 type: string
+ *                 enum: [beginner, intermediate, advanced]
+ *               questionType:
+ *                 type: string
+ *                 enum: [multiple_choice, free_text]
+ *     responses:
+ *       200:
+ *         description: Generated question drafts; not saved
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminGenerateLessonQuestionsSuccess"
+ *       401:
+ *         description: Unauthorized
+ *       403:
+ *         description: Admin role required
+ *       404:
+ *         description: Lesson not found
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       422:
+ *         description: Invalid request or generated output
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       429:
+ *         description: Rate limit exceeded
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       502:
+ *         description: AI provider failure or malformed output
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       503:
+ *         description: AI service is not configured or rate limited
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       504:
+ *         description: AI provider timeout
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ * /api/admin/lessons/{lessonId}/questions/bulk:
+ *   post:
+ *     summary: Save reviewed lesson question drafts (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: lessonId
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [source, questions]
+ *             properties:
+ *               source:
+ *                 type: string
+ *                 enum: [ai, manual]
+ *               difficulty:
+ *                 type: string
+ *                 enum: [beginner, intermediate, advanced]
+ *               questions:
+ *                 type: array
+ *                 minItems: 1
+ *                 maxItems: 20
+ *                 items:
+ *                   type: object
+ *     responses:
+ *       201:
+ *         description: Questions saved in one transaction
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminBulkSaveQuestionsSuccess"
+ *       401:
+ *         description: Unauthorized
+ *       403:
+ *         description: Admin role required
+ *       404:
+ *         description: Lesson not found
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       409:
+ *         description: Lesson is published
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       422:
+ *         description: Invalid question data
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ * /api/admin/questions/{questionId}/ai/regenerate:
+ *   post:
+ *     summary: Generate a replacement question candidate (admin only)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: questionId
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [reason]
+ *             properties:
+ *               reason:
+ *                 type: string
+ *                 enum: [unclear, too_easy, too_hard, incorrect, other]
+ *               feedback:
+ *                 type: string
+ *                 maxLength: 500
+ *     responses:
+ *       200:
+ *         description: Candidate question; not saved
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminRegenerateQuestionSuccess"
+ *       401:
+ *         description: Unauthorized
+ *       403:
+ *         description: Admin role required
+ *       404:
+ *         description: Question not found
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       422:
+ *         description: Invalid request or difficulty boundary
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       429:
+ *         description: Rate limit exceeded
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       502:
+ *         description: AI provider failure or malformed output
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       503:
+ *         description: AI service is not configured or rate limited
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ *       504:
+ *         description: AI provider timeout
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: "#/components/schemas/AdminAuthoringError"
+ */
+router.post(
+  "/lessons/:lessonId/ai/generate-questions",
+  authoringRequestId,
+  generateLessonQuestionsRateLimit,
+  generateLessonQuestionsValidation,
+  adminAuthoring.generateLessonQuestions,
+);
+router.post(
+  "/lessons/:lessonId/questions/bulk",
+  authoringRequestId,
+  saveReviewedQuestionsValidation,
+  adminAuthoring.saveReviewedQuestions,
+);
+router.post(
+  "/questions/:questionId/ai/regenerate",
+  authoringRequestId,
+  regenerateStoredQuestionRateLimit,
+  regenerateStoredQuestionValidation,
+  adminAuthoring.regenerateQuestion,
+);
+
+/**
+ * @swagger
+ * /api/admin/lessons/{lessonId}/questions/{questionId}:
  *   put:
  *     summary: Update a question
  *     tags: [Admin]
@@ -371,11 +862,11 @@ router.get("/question-sets/:setId/questions", admin.getQuestionsBySetId);
  *       - bearerAuth: []
  *     parameters:
  *       - in: path
- *         name: setId
+ *         name: lessonId
  *         required: true
  *         schema:
  *           type: integer
- *         description: Question set ID
+ *         description: Lesson ID
  *       - in: path
  *         name: questionId
  *         required: true
@@ -388,21 +879,30 @@ router.get("/question-sets/:setId/questions", admin.getQuestionsBySetId);
  *         application/json:
  *           schema:
  *             type: object
- *             required:
- *               - questionText
- *               - questionType
- *               - options
  *             properties:
  *               questionText:
  *                 type: string
  *                 description: The question text
  *               questionType:
  *                 type: string
- *                 enum: [multiple_choice, true_false]
+ *                 enum: [multiple_choice, free_text]
  *                 description: Type of question
+ *               explanation:
+ *                 type: string
+ *                 nullable: true
+ *               referenceAnswer:
+ *                 type: string
+ *                 nullable: true
+ *               difficulty:
+ *                 type: string
+ *                 enum: [beginner, intermediate, advanced]
+ *                 nullable: true
+ *               position:
+ *                 type: integer
  *               options:
  *                 type: array
- *                 minItems: 2
+ *                 minItems: 4
+ *                 maxItems: 4
  *                 items:
  *                   type: object
  *                   required:
@@ -428,7 +928,7 @@ router.get("/question-sets/:setId/questions", admin.getQuestionsBySetId);
  *                 question:
  *                   type: object
  *       404:
- *         description: Question set or question not found
+ *         description: Lesson or question not found
  *       422:
  *         description: Validation error
  *       500:
@@ -440,11 +940,11 @@ router.get("/question-sets/:setId/questions", admin.getQuestionsBySetId);
  *       - bearerAuth: []
  *     parameters:
  *       - in: path
- *         name: setId
+ *         name: lessonId
  *         required: true
  *         schema:
  *           type: integer
- *         description: Question set ID
+ *         description: Lesson ID
  *       - in: path
  *         name: questionId
  *         required: true
@@ -464,17 +964,17 @@ router.get("/question-sets/:setId/questions", admin.getQuestionsBySetId);
  *                 message:
  *                   type: string
  *       404:
- *         description: Question set or question not found
+ *         description: Lesson or question not found
  *       500:
  *         description: Server error
  */
 router.put(
-  "/question-sets/:setId/questions/:questionId",
-  createQuestionValidationRules,
+  "/lessons/:lessonId/questions/:questionId",
+  updateQuestionValidationRules,
   admin.updateQuestion,
 );
 router.delete(
-  "/question-sets/:setId/questions/:questionId",
+  "/lessons/:lessonId/questions/:questionId",
   admin.deleteQuestion,
 );
 
@@ -711,20 +1211,20 @@ router.delete("/users/:id", admin.deleteUser);
  *                         format: date-time
  *                       user:
  *                         type: object
- *                       questionSet:
+ *                       lesson:
  *                         type: object
  *       500:
  *         description: Server error
  *
  * /api/admin/attempts:
  *   get:
- *     summary: Get all attempts with stats grouped by question set
+ *     summary: Get all attempts with stats grouped by lesson
  *     tags: [Admin]
  *     security:
  *       - bearerAuth: []
  *     responses:
  *       200:
- *         description: List of all attempts with percentage and question set stats
+ *         description: List of all attempts with percentage and lesson stats
  *         content:
  *           application/json:
  *             schema:
@@ -741,7 +1241,7 @@ router.delete("/users/:id", admin.deleteUser);
  *                         type: integer
  *                       userId:
  *                         type: integer
- *                       questionSetId:
+ *                       lessonId:
  *                         type: integer
  *                       score:
  *                         type: integer
@@ -756,14 +1256,14 @@ router.delete("/users/:id", admin.deleteUser);
  *                         format: date-time
  *                       user:
  *                         type: object
- *                       questionSet:
+ *                       lesson:
  *                         type: object
- *                 questionSetStats:
+ *                 lessonStats:
  *                   type: array
  *                   items:
  *                     type: object
  *                     properties:
- *                       questionSetId:
+ *                       lessonId:
  *                         type: integer
  *                       totalAttempts:
  *                         type: integer
@@ -771,7 +1271,7 @@ router.delete("/users/:id", admin.deleteUser);
  *                         type: integer
  *                       averageScore:
  *                         type: integer
- *                       questionSet:
+ *                       lesson:
  *                         type: object
  *                 total:
  *                   type: integer

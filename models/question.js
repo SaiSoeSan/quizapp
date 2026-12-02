@@ -9,12 +9,17 @@ module.exports = (sequelize, DataTypes) => {
      */
     static associate(models) {
       // define association here
-      Question.belongsTo(models.QuestionSet, {
-        foreignKey: "questionSetId",
+      Question.belongsTo(models.Lesson, {
+        foreignKey: "lessonId",
+        as: "lesson",
       });
 
       Question.hasMany(models.Option, {
         as: "options",
+      });
+      Question.hasMany(models.AttemptHint, {
+        foreignKey: "questionId",
+        as: "attemptHints",
       });
     }
   }
@@ -26,15 +31,36 @@ module.exports = (sequelize, DataTypes) => {
         field: "question_text",
       },
       questionType: {
-        type: DataTypes.ENUM,
-        values: ["multiple_choice", "true_false"],
+        type: DataTypes.ENUM("multiple_choice", "free_text"),
         allowNull: false,
         field: "question_type",
       },
-      questionSetId: {
+      lessonId: {
         type: DataTypes.INTEGER,
         allowNull: false,
-        field: "question_set_id",
+        field: "lesson_id",
+      },
+      explanation: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+      },
+      referenceAnswer: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+        field: "reference_answer",
+      },
+      source: {
+        type: DataTypes.ENUM("manual", "ai"),
+        allowNull: false,
+        defaultValue: "manual",
+      },
+      difficulty: {
+        type: DataTypes.ENUM("beginner", "intermediate", "advanced"),
+        allowNull: true,
+      },
+      position: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
       },
     },
     {

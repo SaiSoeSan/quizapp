@@ -41,6 +41,29 @@ module.exports = (sequelize, DataTypes) => {
         type: DataTypes.BOOLEAN,
         field: "is_correct",
       },
+      freeTextAnswer: {
+        type: DataTypes.TEXT,
+        field: "free_text_answer",
+      },
+      score: {
+        type: DataTypes.INTEGER,
+      },
+      hintsUsed: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        defaultValue: 0,
+        field: "hints_used",
+      },
+      explanation: {
+        type: DataTypes.TEXT,
+      },
+      feedback: {
+        type: DataTypes.TEXT,
+      },
+      answeredAt: {
+        type: DataTypes.DATE,
+        field: "answered_at",
+      },
     },
     {
       sequelize,

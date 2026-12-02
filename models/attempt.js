@@ -12,13 +12,17 @@ module.exports = (sequelize, DataTypes) => {
         foreignKey: "userId",
         as: "user",
       });
-      Attempt.belongsTo(models.QuestionSet, {
-        foreignKey: "questionSetId",
-        as: "questionSet",
+      Attempt.belongsTo(models.Lesson, {
+        foreignKey: "lessonId",
+        as: "lesson",
       });
       Attempt.hasMany(models.AttemptAnswer, {
         foreignKey: "attemptId",
         as: "attemptAnswers",
+      });
+      Attempt.hasMany(models.AttemptHint, {
+        foreignKey: "attemptId",
+        as: "attemptHints",
       });
     }
   }
@@ -29,14 +33,19 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: false,
         field: "user_id",
       },
-      questionSetId: {
+      lessonId: {
         type: DataTypes.INTEGER,
         allowNull: false,
-        field: "question_set_id",
+        field: "lesson_id",
       },
       score: {
-        type: DataTypes.INTEGER,
+        type: DataTypes.DECIMAL(8, 4),
         defaultValue: 0,
+      },
+      totalQuestions: {
+        type: DataTypes.INTEGER,
+        allowNull: false,
+        field: "total_questions",
       },
       isSubmitted: {
         type: DataTypes.BOOLEAN,
